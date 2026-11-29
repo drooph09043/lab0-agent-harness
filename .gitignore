@@ -6,3 +6,6 @@ __pycache__/
 # harness run artifacts: journals, scorecards and ERP state are per-run output
 .runs/
 journal/
+
+# strategy notes: stays on disk, never committed
+BRIEF.md
