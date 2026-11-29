@@ -3,4 +3,6 @@ __pycache__/
 .pytest_cache/
 .venv/
 *.db
+# harness run artifacts: journals, scorecards and ERP state are per-run output
+.runs/
 journal/
