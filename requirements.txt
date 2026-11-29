@@ -1,7 +1,14 @@
-# The MVP deliberately stays close to the standard library.
+# The core harness stays close to the standard library.
 fastapi>=0.115
 uvicorn>=0.34
 httpx>=0.28
 pydantic>=2.10
 PyYAML>=6.0
+python-multipart>=0.0.9   # the ERP's HTML forms
 pytest>=8.3
+
+# The browser connector only. The MVP and the crash/resume demo run without it;
+# tests/test_parity.py skips itself when it is missing.
+#   python -m pip install playwright
+#   python -m playwright install chromium
+playwright>=1.49

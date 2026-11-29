@@ -1,10 +1,12 @@
 """The harness CLI.
 
     python -m harness.cli run                     # fresh run of the suite
+    python -m harness.cli run --connector ui      # same suite, through a browser
     python -m harness.cli run --crash-at 3        # hard-kill at step 3
     python -m harness.cli resume --run-id <id>    # resume; completed steps skip
     python -m harness.cli cancel --run-id <id>    # request a clean stop
     python -m harness.cli audit                   # the ERP's audit log
+    python -m harness.cli dump                    # normalised state, for diffing
     python -m harness.cli serve                   # the mock ERP
 
 A run id names a journal file; that file is the only thing a resume needs. The
@@ -20,8 +22,10 @@ import os
 import sys
 import time
 import uuid
+from typing import Any
 
 from .connectors.api import DESTRUCTIVE, ApiConnector
+from .connectors.ui import UiConnector
 from .connectors.base import OperationError, TransientError
 from .evals import report
 from .evals.graders import audit_invariants, grade_task
@@ -65,10 +69,21 @@ def deny_destructive(op: str, args: dict) -> tuple[bool, str]:
 # ----------------------------------------------------------------- execution
 
 
+def build_connector(name: str, base_url: str, *, headed: bool = False) -> Any:
+    """The runtime never learns which of these it got; that is the whole point."""
+    if name == "api":
+        return ApiConnector(base_url)
+    if name == "ui":
+        return UiConnector(base_url, headless=not headed)
+    raise SystemExit(f"unknown connector {name!r}; expected api or ui")
+
+
 def execute(
     run_id: str,
     *,
     base_url: str,
+    connector_name: str = "api",
+    headed: bool = False,
     task_ids: list[str] | None,
     crash_at: int | None,
     crash_phase: str,
@@ -77,7 +92,7 @@ def execute(
     json_out: str | None,
     reset: bool,
 ) -> int:
-    connector = ApiConnector(base_url)
+    connector = build_connector(connector_name, base_url, headed=headed)
     try:
         connector.describe()
     except (TransientError, OperationError) as exc:
@@ -168,6 +183,8 @@ def cmd_run(args: argparse.Namespace) -> int:
     return execute(
         run_id,
         base_url=args.url,
+        connector_name=args.connector,
+        headed=args.headed,
         task_ids=args.task,
         crash_at=args.crash_at,
         crash_phase=args.crash_phase,
@@ -190,6 +207,8 @@ def cmd_resume(args: argparse.Namespace) -> int:
     return execute(
         args.run_id,
         base_url=args.url,
+        connector_name=args.connector,
+        headed=args.headed,
         task_ids=args.task,
         crash_at=args.crash_at,
         crash_phase=args.crash_phase,
@@ -229,6 +248,35 @@ def cmd_audit(args: argparse.Namespace) -> int:
     return 0
 
 
+VOLATILE_FIELDS = {"created_at", "posted_at", "closed_at"}
+
+
+def cmd_dump(args: argparse.Namespace) -> int:
+    """Print the ERP's full state, with per-row timestamps dropped.
+
+    Used to diff one access path against another. Timestamps are excluded
+    because they can never match across two separate runs and say nothing about
+    whether the configuration landed the same way.
+    """
+    from mockerp.store import TABLES
+
+    connector = ApiConnector(args.url)
+
+    def strip(value: Any) -> Any:
+        if isinstance(value, dict):
+            return {k: strip(v) for k, v in sorted(value.items()) if k not in VOLATILE_FIELDS}
+        if isinstance(value, list):
+            return [strip(v) for v in value]
+        if isinstance(value, float) and value.is_integer():
+            return int(value)  # 1000.0 over JSON, 1000 typed into a form
+        return value
+
+    state = {table: strip(connector.read(table)) for table in TABLES}
+    print(json.dumps(state, indent=2, sort_keys=True))
+    connector.close()
+    return 0
+
+
 def cmd_journal(args: argparse.Namespace) -> int:
     path = journal_path(args.run_id)
     if not os.path.exists(path):
@@ -254,6 +302,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     def common(p: argparse.ArgumentParser) -> None:
         p.add_argument("--url", default=DEFAULT_BASE_URL, help="mock ERP base URL")
+        p.add_argument(
+            "--connector",
+            choices=("api", "ui"),
+            default="api",
+            help="access path: REST, or Playwright against the same mock",
+        )
+        p.add_argument(
+            "--headed", action="store_true", help="show the browser (ui connector only)"
+        )
         p.add_argument("--task", action="append", help="run only this task id (repeatable)")
         p.add_argument("--crash-at", type=int, help="hard-kill the process at this global step")
         p.add_argument(
@@ -285,6 +342,10 @@ def build_parser() -> argparse.ArgumentParser:
     audit.add_argument("--url", default=DEFAULT_BASE_URL)
     audit.add_argument("--json", action="store_true")
     audit.set_defaults(func=cmd_audit)
+
+    dump = sub.add_parser("dump", help="print normalised ERP state, for diffing")
+    dump.add_argument("--url", default=DEFAULT_BASE_URL)
+    dump.set_defaults(func=cmd_dump)
 
     journal = sub.add_parser("journal", help="print a run journal")
     journal.add_argument("--run-id", required=True)
