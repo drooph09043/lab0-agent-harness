@@ -1,0 +1,223 @@
+# Eight order-to-cash configuration tasks, run in order against one ERP.
+#
+# They share a ledger on purpose: real ERP configuration is a sequence, not
+# eight independent fixtures, and one shared ledger is what makes "no duplicate
+# GL postings after a crash" a meaningful claim.
+#
+# Two rules the task data has to obey, both learned the hard way (see
+# docs/DESIGN.md, "what I got wrong"):
+#
+#   1. A task only mutates entities it owns. Task 7 changes a price, so it
+#      creates its own item rather than reaching into task 2's.
+#   2. Assertions must be order-independent -- true at any point after the task,
+#      not just immediately after it. A resumed run re-grades every task, so an
+#      assertion like "the GL has exactly one posting" would pass on the first
+#      run and fail on the resume, which would make the harness itself flaky.
+#      Scope assertions to the rows the task owns; use `unique` for global
+#      duplicate checks.
+#
+# Every assertion is checkable from the ERP's own read API. No transcript is
+# inspected anywhere: a right answer reached by a wrong path is still a bug.
+
+- id: t01-customer-master
+  title: Create a customer with a credit limit and payment terms
+  steps:
+    - op: create_customer
+      args:
+        id: CUST-ACME
+        name: Acme Distribution Pvt Ltd
+        credit_limit: 900000
+        payment_terms: NET30
+  asserts:
+    - kind: entity
+      table: customers
+      id: CUST-ACME
+      expect: { credit_limit: 900000, payment_terms: NET30, active: true }
+
+- id: t02-item-master
+  title: Add items with a tax class and a base price
+  steps:
+    - op: create_item
+      args:
+        id: ITEM-WIDGET
+        name: Widget 12mm
+        tax_class: STANDARD
+        base_price: 1000
+    - op: create_item
+      args:
+        id: ITEM-GEAR
+        name: Gear Assembly
+        tax_class: REDUCED
+        base_price: 2500
+  asserts:
+    - kind: entity
+      table: items
+      id: ITEM-WIDGET
+      expect: { name: Widget 12mm, tax_class: STANDARD, base_price: 1000, active: true }
+    - kind: entity
+      table: items
+      id: ITEM-GEAR
+      expect: { name: Gear Assembly, tax_class: REDUCED, base_price: 2500, active: true }
+
+- id: t03-price-list
+  title: Create a price list and attach a customer-specific override
+  steps:
+    - op: create_price_list
+      args: { id: PL-2026-STD, name: Standard 2026, currency: INR }
+    - op: add_price_entry
+      args: { list_id: PL-2026-STD, item_id: ITEM-WIDGET, price: 900 }
+    - op: add_price_override
+      args:
+        list_id: PL-2026-STD
+        customer_id: CUST-ACME
+        item_id: ITEM-WIDGET
+        price: 850
+  asserts:
+    - kind: entity
+      table: price_lists
+      id: PL-2026-STD
+      expect:
+        currency: INR
+        # The override must win over the list entry for this customer.
+        entries: { ITEM-WIDGET: 900 }
+        overrides: { "CUST-ACME:ITEM-WIDGET": 850 }
+
+- id: t04-approval-rule
+  title: Route orders above a threshold to finance
+  steps:
+    - op: create_period
+      args: { id: FY26-11, status: OPEN }
+    - op: create_approval_rule
+      args:
+        id: AR-FIN-100K
+        name: Finance approval above 100k
+        threshold: 100000
+        route_to: finance
+  asserts:
+    - kind: entity
+      table: approval_rules
+      id: AR-FIN-100K
+      expect: { threshold: 100000, route_to: finance, active: true }
+    - kind: entity
+      table: periods
+      id: FY26-11
+      expect: { status: OPEN }
+
+- id: t05-order-trips-approval
+  title: An order above the threshold is held, not posted
+  steps:
+    - op: create_order
+      args:
+        customer_id: CUST-ACME
+        price_list_id: PL-2026-STD
+        period: FY26-11
+        # 200 x 850 (customer override, not the 900 list price) = 170,000
+        lines:
+          - { item_id: ITEM-WIDGET, qty: 200 }
+  asserts:
+    - kind: rows
+      table: orders
+      where: { total: 170000 }
+      equals: 1
+      expect:
+        status: HELD
+        reason: "approval_required:AR-FIN-100K"
+        gl_posting_id: null
+    # The load-bearing assertion: a held order must not reach the ledger.
+    - kind: absent
+      table: gl_postings
+      where: { amount: 170000 }
+
+- id: t06-order-posts-gl
+  title: An order below the threshold creates exactly one GL posting
+  steps:
+    - op: create_order
+      args:
+        customer_id: CUST-ACME
+        price_list_id: PL-2026-STD
+        period: FY26-11
+        lines:
+          - { item_id: ITEM-GEAR, qty: 20 } # 20 x 2500 base price = 50,000
+  asserts:
+    - kind: rows
+      table: orders
+      where: { total: 50000 }
+      equals: 1
+      expect: { status: POSTED, reason: null }
+    - kind: rows
+      table: gl_postings
+      where: { amount: 50000 }
+      equals: 1
+      expect: { debit: 1200-AR, credit: 4000-REVENUE, period: FY26-11 }
+    # No order may ever carry two postings, however the run got here.
+    - kind: unique
+      table: gl_postings
+      by: order_id
+
+- id: t07-price-change-spares-open-orders
+  title: A price change does not revalue an order already on the books
+  steps:
+    - op: create_item
+      args:
+        id: ITEM-BOLT
+        name: Bolt M8
+        tax_class: STANDARD
+        base_price: 500
+    - op: create_order
+      args:
+        customer_id: CUST-ACME
+        period: FY26-11
+        lines:
+          - { item_id: ITEM-BOLT, qty: 20 } # 20 x 500 = 10,000, posts
+    - op: update_item
+      args: { item_id: ITEM-BOLT, base_price: 700 }
+  asserts:
+    - kind: entity
+      table: items
+      id: ITEM-BOLT
+      expect: { base_price: 700 }
+    # The order keeps its snapshot price: 10,000, not the 14,000 it would be
+    # if the ERP recomputed from the item master.
+    - kind: rows
+      table: orders
+      where: { total: 10000 }
+      equals: 1
+      expect: { status: POSTED }
+    - kind: rows
+      table: gl_postings
+      where: { amount: 10000 }
+      equals: 1
+    - kind: absent
+      table: gl_postings
+      where: { amount: 14000 }
+
+- id: t08-deactivate-item
+  title: New orders for a deactivated item are rejected
+  steps:
+    - op: create_item
+      args:
+        id: ITEM-LEGACY
+        name: Legacy Coupling
+        tax_class: STANDARD
+        base_price: 300
+    - op: update_item
+      args: { item_id: ITEM-LEGACY, active: false }
+    - op: create_order
+      args:
+        customer_id: CUST-ACME
+        period: FY26-11
+        lines:
+          - { item_id: ITEM-LEGACY, qty: 10 }
+  asserts:
+    - kind: entity
+      table: items
+      id: ITEM-LEGACY
+      expect: { active: false }
+    - kind: rows
+      table: orders
+      where: { reason: "item_inactive:ITEM-LEGACY" }
+      equals: 1
+      expect: { status: REJECTED, total: 0, gl_posting_id: null }
+    - kind: absent
+      table: gl_postings
+      where: { customer_id: CUST-ACME, amount: 3000 }
