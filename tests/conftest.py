@@ -34,17 +34,16 @@ def child_env(data_dir: str, runs_dir: str, url: str) -> dict[str, str]:
     return env
 
 
-@pytest.fixture
-def erp(tmp_path):
-    """A real mock-ERP process, separate from the test process.
+def start_erp(tmp_path, label: str = "erp"):
+    """Start a real mock-ERP process, separate from the test process.
 
     In-process TestClient would be faster, but the crash tests need the ERP to
     outlive a killed agent -- which is the entire guarantee under test.
     """
     port = free_port()
     url = f"http://127.0.0.1:{port}"
-    data_dir = str(tmp_path / "erp")
-    runs_dir = str(tmp_path / "runs")
+    data_dir = str(tmp_path / label / "erp")
+    runs_dir = str(tmp_path / label / "runs")
 
     proc = subprocess.Popen(
         [
@@ -79,13 +78,36 @@ def erp(tmp_path):
         proc.kill()
         raise RuntimeError("ERP did not start in time")
 
-    yield {"url": url, "data_dir": data_dir, "runs_dir": runs_dir, "proc": proc}
+    return {"url": url, "data_dir": data_dir, "runs_dir": runs_dir, "proc": proc}
 
+
+def stop_erp(instance) -> None:
+    proc = instance["proc"]
     proc.terminate()
     try:
         proc.wait(timeout=10)
     except subprocess.TimeoutExpired:
         proc.kill()
+
+
+@pytest.fixture
+def erp(tmp_path):
+    instance = start_erp(tmp_path)
+    yield instance
+    stop_erp(instance)
+
+
+@pytest.fixture
+def erp_pair(tmp_path):
+    """Two independent ERPs, so each access path gets a pristine target.
+
+    Running both connectors against one ERP would prove nothing: the second run
+    would be graded against state the first one created.
+    """
+    instances = [start_erp(tmp_path, "erp_a"), start_erp(tmp_path, "erp_b")]
+    yield instances
+    for instance in instances:
+        stop_erp(instance)
 
 
 @pytest.fixture
