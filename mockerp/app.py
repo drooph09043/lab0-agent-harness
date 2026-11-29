@@ -15,6 +15,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Response
 from pydantic import BaseModel, Field
 
 from .store import Conflict, Store, now_iso
+from .ui import FORM_SPECS, REF_FIELD, register_ui
 
 DEFAULT_DATA_DIR = os.environ.get("MOCKERP_DATA_DIR", os.path.join(".runs", "erp"))
 
@@ -157,6 +158,11 @@ def create_app(data_dir: str | None = None) -> FastAPI:
             "operations": sorted(OPERATIONS),
             "destructive": ["close_period", "update_item"],
             "idempotency": {"header": "Idempotency-Key", "required": True},
+            # The UI path cannot set a header, so it carries the key in a
+            # reference field instead. Published so a connector can discover
+            # the form contract rather than hardcoding it.
+            "ui_forms": FORM_SPECS,
+            "ui_reference_field": REF_FIELD,
         }
 
     @app.get("/entities/{table}")
@@ -174,6 +180,21 @@ def create_app(data_dir: str | None = None) -> FastAPI:
     @app.get("/audit")
     def audit() -> dict[str, Any]:
         return {"entries": store.audit_entries()}
+
+    @app.get("/references/{reference}")
+    def get_by_reference(reference: str) -> Any:
+        """Look up a document by the reference it was written with.
+
+        This is what makes the UI path safe to retry. A browser cannot send an
+        Idempotency-Key header, so the key travels in a visible reference field
+        and the connector asks this endpoint "did my last submit land?" before
+        filling a form again. Real systems answer the same question through SAP
+        document reference fields or NetSuite's externalId.
+        """
+        hit = store.idempotency.get(reference)
+        if hit is None:
+            raise HTTPException(404, f"no document carries reference {reference!r}")
+        return hit["body"]
 
     @app.post("/_reset")
     def reset() -> dict[str, str]:
@@ -463,6 +484,46 @@ def create_app(data_dir: str | None = None) -> FastAPI:
 
         return commit(response, key, "order.create", body.model_dump(), apply)
 
+    # ---------------------------------------------------------------- the UI
+
+    # Both access paths call these same callables, so a parity difference can
+    # only come from the access path -- never from a second copy of the rules.
+    # Each adapter takes (args, idempotency_key) and returns the written row,
+    # tagged with its table so the UI knows where to redirect.
+    def adapter(fn, model, path_params: tuple[str, ...], table: str):
+        def call(args: dict[str, Any], key: str) -> dict[str, Any]:
+            payload = dict(args)
+            positional = [payload.pop(name) for name in path_params]
+            response = Response()
+            if model is None:
+                result = fn(*positional, response, key)
+            else:
+                result = fn(*positional, model(**payload), response, key)
+            return {**result, "_table": table}
+
+        return call
+
+    operations: dict[str, Any] = {
+        "create_customer": adapter(create_customer, CustomerIn, (), "customers"),
+        "create_item": adapter(create_item, ItemIn, (), "items"),
+        "update_item": adapter(patch_item, ItemPatch, ("item_id",), "items"),
+        "create_price_list": adapter(create_price_list, PriceListIn, (), "price_lists"),
+        "add_price_entry": adapter(
+            add_price_entry, PriceEntryIn, ("list_id",), "price_lists"
+        ),
+        "add_price_override": adapter(
+            add_price_override, PriceOverrideIn, ("list_id",), "price_lists"
+        ),
+        "create_approval_rule": adapter(
+            create_approval_rule, ApprovalRuleIn, (), "approval_rules"
+        ),
+        "create_period": adapter(create_period, PeriodIn, (), "periods"),
+        "close_period": adapter(close_period, None, ("period_id",), "periods"),
+        "create_order": adapter(create_order, OrderIn, (), "orders"),
+    }
+    assert set(operations) == OPERATIONS, "the UI and the API disagree on the op list"
+
+    register_ui(app, store, operations)
     return app
 
 
