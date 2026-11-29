@@ -59,8 +59,18 @@ def _select(rows: list[dict[str, Any]], where: dict[str, Any]) -> list[dict[str,
     return [row for row in rows if all(_equal(row.get(k), v) for k, v in where.items())]
 
 
+KINDS = ("entity", "count", "rows", "absent", "unique")
+
+
 def grade_assert(connector: Any, spec: dict[str, Any]) -> AssertResult:
     kind = spec["kind"]
+
+    # Checked before anything is read, so a typo in tasks.yaml fails as an
+    # assertion rather than crashing the run -- and never reads as a pass.
+    if kind not in KINDS:
+        return AssertResult(
+            kind, False, f"unknown assertion kind {kind!r}; expected one of {KINDS}"
+        )
 
     if kind == "entity":
         table, entity_id = spec["table"], spec["id"]
@@ -114,7 +124,7 @@ def grade_assert(connector: Any, spec: dict[str, Any]) -> AssertResult:
             f"{spec['table']}.{by} unique" if not dupes else f"duplicate {by}: {dupes}",
         )
 
-    return AssertResult(kind, False, f"unknown assertion kind {kind!r}")
+    raise AssertionError(f"unreachable: {kind!r} is in KINDS but not handled")
 
 
 def grade_task(connector: Any, task: Any) -> list[AssertResult]:
