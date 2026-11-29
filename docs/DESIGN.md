@@ -117,15 +117,31 @@ speaks HTTP.
 This is not architecture for its own sake. It is the reason ABAP, X++ and browser
 automation sit in the same job posting as REST: a large share of enterprise
 configuration has no usable API, so you drive the UI. A runtime that assumes an
-API cannot be pointed at the systems that actually need the work. `apply()` takes
-the idempotency key as an argument precisely so a UI connector — where you cannot
-set a header — must still answer the question "have I already done this?", by
-reading back a reference field or checking for the record first.
+API cannot be pointed at the systems that actually need the work.
 
-The parity test (same task, both connectors, identical final state) is the stretch
-goal that would prove this claim. Right now the abstraction is *designed* for it
-and **not yet demonstrated by it**, which is a weaker statement and the accurate
-one.
+`ui.py` is that second path: Chromium filling HTML forms on the same mock. The
+identical eight-task suite produces **byte-identical final state** through either
+connector (`tests/test_parity.py`, `scripts\parity.ps1`), against two separate
+ERP instances so the second run cannot be graded against the first one's state.
+
+`apply()` takes the idempotency key as an argument precisely because of this
+path. A browser cannot set a header, so the key goes into a visible reference
+field — which is what SAP document references and NetSuite's `externalId` are —
+and the connector queries that reference *before* filling a form, because through
+a UI the honest answer to "did my last click land?" is to go and look.
+
+That produced the one difference worth reporting, and it is a difference in
+mechanism rather than outcome:
+
+| | duplicate submit | audit record |
+|---|---|---|
+| REST | sent; the ERP absorbs it | `order.create.replay` |
+| browser | never sent; the reference is checked first | none |
+
+Both are safe to retry. The REST path delegates the decision to the target, the
+browser path makes it before acting. Neither is more correct, and a harness that
+assumed the first shape would quietly break on the second — which is the actual
+argument for keeping the transport out of the runtime.
 
 ---
 
@@ -168,6 +184,16 @@ Unknown kinds are now validated up front, and there is a test asserting that a
 nonsense assertion kind fails. Graders that are wrong in a lenient direction are
 worse than no graders, because they report green for a suite they never ran.
 
+### I assumed dedupe would look the same through every path
+
+I built the idempotency story around "send the key, let the target dedupe", and
+that is simply unavailable through a browser. Writing the UI connector forced a
+second shape — ask the target whether the reference was already used, *then*
+act — which is strictly better suited to a UI and which the original design would
+not have accommodated without the key being an `apply()` argument. That it fit at
+all was luck in the design rather than foresight; I had written the right
+signature for a reason I had only half understood.
+
 ### The demo script lied about its own result
 
 The first version of `scripts/demo.ps1` wrapped the harness call in a PowerShell
@@ -190,10 +216,15 @@ This is a mock ERP, and the gap is worth stating precisely rather than waving at
   external reference field the connector stamps and then queries. Some
   operations have no such handle at all, and those need the approval gate rather
   than clever retry logic.
-- **UI connectors cannot checkpoint as finely.** A browser flow spanning six
-  screens either completes or leaves a partial record, and "did step 4 land?" may
-  only be answerable by navigating back and reading. The step granularity would
-  have to follow the system's own commit boundaries, not the agent's plan.
+- **UI connectors cannot checkpoint as finely.** The forms here are
+  single-screen, so one submit is one step. A real flow spanning six screens
+  either completes or leaves a partial record, and "did step 4 land?" may only be
+  answerable by navigating back and reading. Step granularity would have to
+  follow the system's own commit boundaries, not the agent's plan.
+- **The UI here is honest but tame.** It has stable element ids, no iframes, no
+  session timeouts, no client-side validation and no dynamic grid that adds rows
+  as you fill them. Every one of those is normal in a real ERP and every one
+  breaks naive automation.
 - **State is not resettable.** `/_reset` exists for test fixtures. Real
   evaluation needs sandbox tenants, seeded clients, or compensating transactions,
   and the last of those is its own correctness problem.

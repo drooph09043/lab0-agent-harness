@@ -87,7 +87,7 @@ A demo proves it worked once. The guarantee is enforced by
 
 ```powershell
 python -m pytest tests -q
-# 53 passed
+# 58 passed
 ```
 
 Those tests start the ERP as its own process and run the harness as a child so
@@ -95,6 +95,54 @@ it can genuinely be killed. They assert the crash **landed in the dangerous
 window** before asserting the recovery — a test that quietly stopped reproducing
 the hard case would otherwise pass forever. Crashes at steps 1, 5, 9, 12 and 16
 are covered too, because the guarantee cannot depend on where the kill lands.
+
+## The second proof: connector parity
+
+A large share of enterprise configuration has no usable API — you drive the UI,
+with ABAP or X++ behind it. So the harness must not care which access path a
+system offers, and the way to show that is an identical result, not a diagram.
+
+```powershell
+python -m pip install playwright
+python -m playwright install chromium        # ~124 MB
+
+powershell -ExecutionPolicy Bypass -File scripts\parity.ps1
+```
+
+Two independent ERPs. The identical eight-task suite runs through REST against
+one and through **a real Chromium browser filling HTML forms** against the other:
+
+```
+  PASS: byte-identical state across 156 lines of ERP data.
+        REST and browser, same tasks, same result. The runtime
+        was never told which connector it was handed.
+```
+
+The same suite also survives the crash/resume demo through the browser:
+
+```powershell
+python -m harness.cli run    --run-id ui-demo --connector ui --crash-at 10
+python -m harness.cli resume --run-id ui-demo --connector ui -v
+#   STEP DISPOSITION   applied=6  replayed=1  skipped=9
+#   TASKS 8/8 passed
+```
+
+A browser cannot set a header, so there is nowhere to put an `Idempotency-Key`.
+The key rides in a **visible reference field** instead — which is exactly what
+SAP document references and NetSuite's `externalId` are — and the connector
+queries that reference *before* filling a form, because through a UI the honest
+answer to "did my last click land?" is to go and look.
+
+That is the one real difference between the paths, and it is mechanism, not
+outcome:
+
+| | duplicate submit | audit record |
+|---|---|---|
+| REST | sent; the ERP absorbs it | `order.create.replay` |
+| browser | never sent; the reference is checked first | none |
+
+Both are safe to retry. A harness that assumed the first shape would quietly
+break on the second.
 
 ## How it works
 
@@ -121,19 +169,22 @@ one holding the state.
 
 ```
 mockerp/              FastAPI order-to-cash ERP + append-only audit log
+mockerp/ui.py         plain HTML screens over the same state
 harness/
   journal.py          fsynced action log; derived idempotency keys
   runtime.py          checkpoint, retry, cancel, resume
   connectors/base.py  describe / read / apply / reset — no transport named
-  connectors/api.py   the only file that knows the ERP speaks HTTP
+  connectors/api.py   the REST path
+  connectors/ui.py    the Playwright path, against the same mock
   evals/tasks.yaml    8 order-to-cash configuration tasks
   evals/graders.py    state-diff assertions + audit-log invariants
   evals/report.py     scorecard
 scripts/demo.ps1      the crash/resume demo, scripted
+scripts/parity.ps1    REST vs browser, diffed
 docs/DESIGN.md        the opinions, and what I got wrong
 ```
 
-About 1,500 lines of implementation, 600 of tests.
+About 2,000 lines of implementation, 800 of tests.
 
 ## The tasks
 
@@ -171,16 +222,19 @@ It is a mock ERP, not SAP. Stated plainly because the gap is the interesting par
   need the approval gate, not cleverer retries.
 - **UI connectors cannot checkpoint this finely.** A six-screen browser flow
   commits on its own boundaries, not the agent's plan.
-- **Connector parity is designed for, not yet demonstrated.** The protocol names
-  no transport and `apply()` takes the key as an argument precisely so a UI
-  connector must still answer "have I already done this?". The Playwright
-  connector that would prove it is not built.
+- **The UI is honest but tame.** Stable element ids, no iframes, no session
+  timeouts, no client-side validation, no grid that grows as you fill it. All
+  four are normal in a real ERP and all four break naive automation.
+- **UI steps are single-screen.** One submit is one step here. A real six-screen
+  flow commits on its own boundaries, not the agent's.
 - **No concurrency story.** One agent, one run, one process.
 - **The agent is deterministic.** Task plans are checked in, so the runtime can
   be judged on its own terms. Swapping in a model means replacing the plan
   source, not the runtime — which is the point of grading final state.
 
 Also cut on purpose: auth, multi-tenancy, LLM-as-judge, a trace viewer, Docker.
+Playwright is the only non-core dependency, and the MVP runs without it — the
+parity test skips itself when it is absent.
 
 `docs/DESIGN.md` has the full reasoning, including four things I got wrong — the
 worst being eval assertions that were only true for an instant, which would have
